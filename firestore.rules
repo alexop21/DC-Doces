@@ -1,0 +1,172 @@
+rules_version = '2';
+
+// ============================================================================
+// DC Doces — Regras de Segurança do Firestore
+//
+// Modelo: o app roda só no navegador (sem Cloud Functions), então a regra de
+// negócio da reserva (estoque, ticket, dívida, bloqueio) é executada no
+// cliente, dentro de uma transação. Estas regras LIMITAM o que um cliente
+// consegue gravar: ele nunca reduz a própria dívida, nunca se desbloqueia,
+// nunca muda role/limite e só consegue baixar estoque. O Admin nunca leva a dívida
+// abaixo de zero (abatimento <= saldo devedor).
+// Para garantia total (ex.: impedir uma reserva "fantasma"), mova a reserva
+// para uma Cloud Function — ver README.
+//
+// IMPORTANTE: revise e teste no Rules Playground / Emulator antes de produção.
+// ============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return signedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Limite de crédito padrão vigente (settings/store), ou R$ 100 se ainda não configurado.
+    function defaultCreditLimit() {
+      return exists(/databases/$(database)/documents/settings/store)
+        ? get(/databases/$(database)/documents/settings/store).data.defaultCreditLimit
+        : 100;
+    }
+
+    // ---------------------------------------------------------------- users
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+
+      // Auto-cadastro: sempre cliente, sem dívida, desbloqueado, limite padrão.
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.role == 'client'
+        && request.resource.data.currentDebt == 0
+        && request.resource.data.creditLimit == defaultCreditLimit()
+        && request.resource.data.isBlocked == false
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0;
+
+      allow update:
+        // ADMIN: só nome/telefone/foto e saldo/bloqueio (nunca role, uid, limite, e-mail).
+        // Abatimento: a dívida nunca pode ficar negativa, ou seja, o admin não consegue
+        // descontar mais do que o cliente deve; `isBlocked` tem que refletir o limite.
+        (isAdmin()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['name', 'phone', 'photoURL', 'currentDebt', 'isBlocked'])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentDebt'])
+              || (request.resource.data.currentDebt is number
+                  && request.resource.data.currentDebt >= 0
+                  && request.resource.data.isBlocked ==
+                     (request.resource.data.currentDebt >= resource.data.creditLimit))))
+        ||
+        (isOwner(uid) && (
+          // Configurações: nome, telefone e foto (Storage URL ou miniatura inline pequena).
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'photoURL'])
+            && request.resource.data.name is string
+            && request.resource.data.name.size() > 0
+            && request.resource.data.name.size() <= 100
+            && request.resource.data.get('phone', '') is string
+            && request.resource.data.get('phone', '').size() <= 30
+            && request.resource.data.get('photoURL', '') is string
+            && request.resource.data.get('photoURL', '').size() <= 60000)
+          ||
+          // Checkout: só pode AUMENTAR a dívida, sem passar do limite, e só se ainda não
+          // estiver bloqueado; o bloqueio tem que refletir o limite.
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentDebt', 'isBlocked'])
+            && resource.data.isBlocked == false
+            && request.resource.data.currentDebt > resource.data.currentDebt
+            && request.resource.data.currentDebt <= resource.data.creditLimit
+            && request.resource.data.isBlocked ==
+               (request.resource.data.currentDebt >= resource.data.creditLimit))
+        ));
+
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------- products
+    match /products/{productId} {
+      allow read: if signedIn();
+
+      // Categoria: Doce | Salgado | Outros (produtos antigos sem o campo contam como Outros).
+      allow create: if isAdmin()
+        && request.resource.data.get('category', 'Outros') in ['Doce', 'Salgado', 'Outros'];
+      allow delete: if isAdmin();
+
+      allow update: if (isAdmin()
+          && request.resource.data.get('category', 'Outros') in ['Doce', 'Salgado', 'Outros'])
+        || (signedIn()
+          // Checkout: só o estoque muda, e só diminui (1 a 50 unidades por item), sem ficar negativo.
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock'])
+          && request.resource.data.stock >= 0
+          && request.resource.data.stock < resource.data.stock
+          && resource.data.stock - request.resource.data.stock <= 50);
+    }
+
+    // --------------------------------------------------------------- orders
+    match /orders/{orderId} {
+      // Cliente lê só os próprios pedidos (a query deve filtrar por clientId).
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.clientId == request.auth.uid);
+
+      // Checkout do carrinho: itens em lista, valor positivo e dentro do limite do cliente,
+      // status inicial "andamento", cliente não bloqueado.
+      allow create: if signedIn()
+        && orderId.matches('DC-[0-9]+')
+        && request.resource.data.id == orderId
+        && request.resource.data.clientId == request.auth.uid
+        && request.resource.data.status == 'andamento'
+        && request.resource.data.items is list
+        && request.resource.data.items.size() >= 1
+        && request.resource.data.items.size() <= 30
+        && request.resource.data.itemsSummary is string
+        && request.resource.data.itemsSummary.size() <= 600
+        && request.resource.data.value is number
+        && request.resource.data.value > 0
+        && request.resource.data.value <=
+           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.creditLimit
+        && request.resource.data.createdAt == request.time
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false;
+
+      // Admin: só troca o status (e dá baixa de pagamento, ajustando a dívida em `users`).
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['andamento', 'preparando', 'entregue', 'naopago', 'pago'];
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------- counters
+    // Sequência dos tickets (DC-1043, DC-1044...). Cliente só avança de 1 em 1.
+    match /counters/{counterId} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        || (counterId == 'orders' && request.resource.data.last == 1001);
+      allow update: if isAdmin()
+        || (counterId == 'orders'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['last'])
+          && request.resource.data.last == resource.data.last + 1);
+    }
+
+    // ---------------------------------------------------------------- notes
+    match /notes/{noteId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ------------------------------------------------------------- settings
+    // Configurações da loja: todos logados leem (nome, tema, limite padrão);
+    // só o Admin altera.
+    match /settings/{settingId} {
+      allow read: if signedIn();
+      allow write: if isAdmin()
+        && request.resource.data.defaultCreditLimit is number
+        && request.resource.data.defaultCreditLimit > 0
+        && request.resource.data.storeName is string
+        && request.resource.data.storeName.size() > 0;
+    }
+  }
+}

@@ -1,0 +1,21 @@
+rules_version = '2';
+
+// ============================================================================
+// DC Doces — Regras do Firebase Storage
+//
+// Só existe uma pasta: avatars/{uid} (foto de perfil). Qualquer usuário logado
+// pode VER (o Admin precisa mostrar as fotos dos clientes no ranking); cada pessoa
+// só grava/apaga a PRÓPRIA foto, e só imagem de até 1 MB (o app já envia ~20 KB).
+// ============================================================================
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /avatars/{uid} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.size < 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
